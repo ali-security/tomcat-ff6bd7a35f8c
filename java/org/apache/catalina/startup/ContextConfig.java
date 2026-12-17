@@ -647,7 +647,7 @@ public class ContextConfig implements LifecycleListener {
         }
 
         // Re-calculate now docBase is a canonical path
-        docBaseInAppBase = docBase.startsWith(appBase.getPath() + File.separatorChar);
+        docBaseInAppBase = new File(docBase).toPath().startsWith(appBase.toPath());
 
         if (docBaseInAppBase) {
             docBase = docBase.substring(appBase.getPath().length());
