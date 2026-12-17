@@ -317,6 +317,39 @@ public class TestFormAuthenticator extends TomcatBaseTest {
 
 
     /*
+     * CVE-2019-17563: the session ID must change as soon as the user is
+     * authenticated by the login form submission, not only when the saved
+     * request is later restored.
+     */
+    @Test
+    public void testSessionIdChangedOnLoginResponse() throws Exception {
+
+        FormAuthClientSelectedMethods client =
+                new FormAuthClientSelectedMethods(true, true, true, true);
+
+        // First request for protected resource gets the login page
+        client.doResourceRequest("PUT", true, "/test?" +
+                SelectedMethodsServlet.PARAM + "=" +
+                SelectedMethodsServlet.VALUE, null);
+        Assert.assertTrue(client.getResponseLine(), client.isResponse200());
+        Assert.assertTrue(client.isResponseBodyOK());
+        String originalSessionId = client.getSessionId();
+        Assert.assertNotNull(originalSessionId);
+        client.reset();
+
+        // Second request replies to the login challenge
+        client.doResourceRequest("POST", true, "/test/j_security_check",
+                FormAuthClientBase.LOGIN_REPLY);
+        Assert.assertTrue("login failed " + client.getResponseLine(),
+                client.isResponse303());
+        String loginSessionId = client.getSessionId();
+        client.reset();
+
+        Assert.assertNotEquals(originalSessionId, loginSessionId);
+    }
+
+
+    /*
      * Choreograph the steps of the test dialogue with the server
      *  1. while not authenticated, try to access a protected resource
      *  2. respond to the login challenge with good credentials
