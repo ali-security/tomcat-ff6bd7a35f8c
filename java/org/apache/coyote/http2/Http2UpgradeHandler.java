@@ -133,6 +133,24 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     private final PingManager pingManager = getPingManager();
     private volatile int newStreamsSinceLastPrune = 0;
     // Tracking for when the connection is blocked (windowSize < 1)
+    // The int array must have 3 elements. There are:
+    //   [0] - The number of bytes the Stream requires from the connection
+    //         window. This excludes any allocation that has already been made.
+    //   [1] - The number of bytes that has been allocated from the connection
+    //         window. This excludes any bytes that have been written since the
+    //         allocation was made.
+    //   [2] - 1 if the stream thread has been notified that an allocation has
+    //         been made but has not yet consumed that allocation. 0 in all
+    //         other cases. The purpose of this is to avoid the incorrect
+    //         triggering of a timeout for the following sequence of events:
+    //         window update 1
+    //         allocation 1
+    //         notify 1
+    //         window update 2
+    //         allocation 2
+    //         act on notify 1 (using allocation 1 and 2)
+    //         notify 2
+    //         act on notify 2 (timeout due to no allocation)
     private final Map<AbstractStream,int[]> backLogStreams = new ConcurrentHashMap<>();
     private long backLogSize = 0;
 
@@ -771,7 +789,8 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
         // Need to be holding the stream lock so releaseBacklog() can't notify
         // this thread until after this thread enters wait()
         int allocation = 0;
-        synchronized (stream) {
+        Object connectionAllocationLock = stream.getConnectionAllocationLock();
+        synchronized (connectionAllocationLock) {
             do {
                 synchronized (this) {
                     if (!stream.canWrite()) {
@@ -784,12 +803,12 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                         // Has this stream been granted an allocation
                         int[] value = backLogStreams.get(stream);
                         if (value == null) {
-                            value = new int[] { reservation, 0 };
+                            value = new int[] { reservation, 0, 0 };
                             backLogStreams.put(stream, value);
                             backLogSize += reservation;
                             // Add the parents as well
                             AbstractStream parent = stream.getParentStream();
-                            while (parent != null && backLogStreams.putIfAbsent(parent, new int[2]) == null) {
+                            while (parent != null && backLogStreams.putIfAbsent(parent, new int[3]) == null) {
                                 parent = parent.getParentStream();
                             }
                         } else {
@@ -802,11 +821,13 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                                     // backlog.
                                     backLogStreams.remove(stream);
                                 } else {
-                                    // This allocation has been used. Reset the
-                                    // allocation to zero. Leave the stream on
-                                    // the backlog as it still has more bytes to
-                                    // write.
+                                    // This allocation has been used. Leave the
+                                    // stream on the backlog as it still has
+                                    // more bytes to write.
+                                    // Reset the allocation to zero.
                                     value[1] = 0;
+                                    // Clear the notify in progress marker
+                                    value[2] = 0;
                                 }
                             }
                         }
@@ -821,7 +842,40 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                 if (allocation == 0) {
                     if (block) {
                         try {
-                            stream.wait();
+                            // Connection level window is empty. Although this
+                            // request is for a stream, use the connection
+                            // timeout
+                            long writeTimeout = protocol.getWriteTimeout();
+                            if (writeTimeout < 0) {
+                                connectionAllocationLock.wait();
+                            } else {
+                                connectionAllocationLock.wait(writeTimeout);
+                                // Has this stream been granted an allocation
+                                // Note: If the stream in not in this Map then the
+                                //       requested write has been fully allocated
+                                int[] value;
+                                // Ensure allocations made in other threads are visible
+                                synchronized (this) {
+                                    value = backLogStreams.get(stream);
+                                }
+                                // If the stream can no longer be written to
+                                // (e.g. it has been reset) the wait was
+                                // cancelled rather than timed out. That case
+                                // is handled at the start of the loop.
+                                if (value != null && value[1] == 0 && stream.canWrite()) {
+                                    if (log.isDebugEnabled()) {
+                                        log.debug(sm.getString("upgradeHandler.noAllocation",
+                                                connectionId, stream.getIdentifier()));
+                                    }
+                                    // No allocation
+                                    // Close the connection. Do this first since
+                                    // closing the stream will raise an exception
+                                    close();
+                                    // Close the stream (in app code so need to
+                                    // signal to app stream is closing)
+                                    stream.doWriteTimeout();
+                                }
+                            }
                         } catch (InterruptedException e) {
                             throw new IOException(sm.getString(
                                     "upgradeHandler.windowSizeReservationInterrupted", connectionId,
@@ -867,12 +921,13 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                 Response coyoteResponse = ((Stream) stream).getCoyoteResponse();
                 if (coyoteResponse.getWriteListener() == null) {
                     if (log.isDebugEnabled()) {
-                        log.debug(sm.getString("upgradeHandler.notifyAll",
+                        log.debug(sm.getString("upgradeHandler.notify",
                             connectionId, stream.getIdentifier()));
                     }
                     // Blocking, so use notify to release StreamOutputBuffer
-                    synchronized (stream) {
-                        stream.notifyAll();
+                    Object connectionAllocationLock = ((Stream) stream).getConnectionAllocationLock();
+                    synchronized (connectionAllocationLock) {
+                        connectionAllocationLock.notify();
                     }
                 } else {
                     if (log.isDebugEnabled()) {
@@ -920,7 +975,10 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                 int allocation = entry.getValue()[1];
                 if (allocation > 0) {
                     backLogSize -= allocation;
-                    result.add(entry.getKey());
+                    if (entry.getValue()[2] == 0) {
+                        result.add(entry.getKey());
+                        entry.getValue()[2] = 1;
+                    }
                 }
             }
         }
@@ -1044,10 +1102,15 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
 
 
     private void close() {
-        connectionState.set(ConnectionState.CLOSED);
+        ConnectionState previous = connectionState.getAndSet(ConnectionState.CLOSED);
+        if (previous == ConnectionState.CLOSED) {
+            // Already closed
+            return;
+        }
+
         for (Stream stream : streams.values()) {
             // The connection is closing. Close the associated streams as no
-            // longer required.
+            // longer required (also notifies any threads waiting for allocations).
             stream.receiveReset(Http2Error.CANCEL.getCode());
         }
         try {
