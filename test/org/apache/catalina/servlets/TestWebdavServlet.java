@@ -168,6 +168,47 @@ public class TestWebdavServlet extends TomcatBaseTest {
 
     }
 
+    /*
+     * CVE-2026-136450: a recursive COPY or MOVE must not copy the special
+     * directories (WEB-INF/META-INF) to a location where they are exposed.
+     */
+    @Test
+    public void testCopySkipsSpecialPaths() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        File docBase = new File(getTemporaryDirectory(), "webdav-copy-special");
+        File webInf = new File(docBase, "WEB-INF");
+        Assert.assertTrue(webInf.mkdirs());
+        addDeleteOnTearDown(docBase);
+        try (java.io.FileWriter fw = new java.io.FileWriter(new File(webInf, "secret.txt"))) {
+            fw.write("secret");
+        }
+
+        Context ctx = tomcat.addContext("", docBase.getAbsolutePath());
+        WebdavServlet servlet = new WebdavServlet();
+        Wrapper wrapper = Tomcat.addServlet(ctx, "webdav", servlet);
+        wrapper.addInitParameter("readonly", "false");
+        wrapper.setLoadOnStartup(1);
+        ctx.addServletMappingDecoded("/*", "webdav");
+
+        tomcat.start();
+
+        java.lang.reflect.Method copyResource = WebdavServlet.class.getDeclaredMethod(
+                "copyResource", java.util.Hashtable.class, String.class, String.class);
+        copyResource.setAccessible(true);
+        java.util.Hashtable<String,Integer> errorList = new java.util.Hashtable<>();
+        Object result = copyResource.invoke(servlet, errorList, "/WEB-INF", "/leaked");
+
+        Assert.assertEquals(Boolean.TRUE, result);
+        Assert.assertTrue(errorList.isEmpty());
+        Assert.assertFalse(new File(docBase, "leaked").exists());
+
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/leaked/secret.txt", res, null);
+        Assert.assertEquals(HttpServletResponse.SC_NOT_FOUND, rc);
+    }
+
+
     public static int getUrl(String path, ByteChunk out,
             Map<String, List<String>> resHead) throws IOException {
         out.recycle();
