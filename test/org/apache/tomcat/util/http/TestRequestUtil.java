@@ -156,6 +156,43 @@ public class TestRequestUtil {
         doTestNormalize("/a/b/./", "/a/b/");
     }
 
+    @Test
+    public void testNormalizeMixedSegments() {
+        doTestNormalize("/a/./b/../c//d/./../e/", "/a/c/e/");
+        doTestNormalize("/a/b/../../..", null);
+        doTestNormalize("/a/./../b", "/b");
+        doTestNormalize("/./", "/");
+        doTestNormalize("/a//../b", "/b");
+    }
+
+    /*
+     * Normalization of a long run of '/' or of many '.' / '..' segments must
+     * be linear. The previous implementation was O(n^2) and took many seconds
+     * for inputs of this size.
+     */
+    @Test(timeout = 10000)
+    public void testNormalizeManySlashesPerformance() {
+        StringBuilder sb = new StringBuilder("/a");
+        for (int i = 0; i < 200000; i++) {
+            sb.append('/');
+        }
+        sb.append('b');
+        doTestNormalize(sb.toString(), "/a/b");
+    }
+
+    @Test(timeout = 10000)
+    public void testNormalizeManyDotSegmentsPerformance() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 100000; i++) {
+            sb.append("/.");
+        }
+        for (int i = 0; i < 50000; i++) {
+            sb.append("/x/..");
+        }
+        sb.append("/b");
+        doTestNormalize(sb.toString(), "/b");
+    }
+
     private void doTestNormalize(String input, String expected) {
         Assert.assertEquals(expected,RequestUtil.normalize(input));
     }
