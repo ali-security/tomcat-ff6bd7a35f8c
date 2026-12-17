@@ -268,6 +268,17 @@ class Http2Parser {
 
         swallow(streamId, padLength, true, buffer);
 
+        try {
+            // Validate the headers so far
+            hpackDecoder.getHeaderEmitter().validateHeaders();
+        } catch (StreamException se) {
+            // The block has been abandoned and any undecoded bytes left in the buffer
+            // would be decoded as part of the next header block on this connection.
+            // Force clearing of the buffer.
+            afterHeadersCompleteCleanUp(true);
+            throw se;
+        }
+
         if (Flags.isEndOfHeaders(flags)) {
             onHeadersComplete(streamId);
         } else {
@@ -424,9 +435,26 @@ class Http2Parser {
                     Integer.toString(streamId)), Http2Error.PROTOCOL_ERROR);
         }
 
+        boolean endOfHeaders = Flags.isEndOfHeaders(flags);
+
         readHeaderPayload(streamId, payloadSize, buffer);
 
-        if (Flags.isEndOfHeaders(flags)) {
+        try {
+            // Validate the headers so far
+            hpackDecoder.getHeaderEmitter().validateHeaders();
+        } catch (StreamException se) {
+            if (endOfHeaders) {
+                // As readHeadersFrame(): the block is complete but has been
+                // abandoned. Force clearing of the buffer so that any undecoded
+                // bytes left by the abandoned block cannot leak into the next
+                // header block on this connection.
+                headersCurrentStream = -1;
+                afterHeadersCompleteCleanUp(true);
+            }
+            throw se;
+        }
+
+        if (endOfHeaders) {
             headersCurrentStream = -1;
             onHeadersComplete(streamId);
         }
@@ -575,11 +603,6 @@ class Http2Parser {
                     Http2Error.COMPRESSION_ERROR);
         }
 
-        // Delay validation (and triggering any exception) until this point
-        // since all the headers still have to be read if a StreamException is
-        // going to be thrown.
-        hpackDecoder.getHeaderEmitter().validateHeaders();
-
         output.headersEnd(streamId);
 
         if (headersEndStream) {
@@ -587,9 +610,17 @@ class Http2Parser {
             headersEndStream = false;
         }
 
+        afterHeadersCompleteCleanUp(false);
+    }
+
+
+    private void afterHeadersCompleteCleanUp(boolean forceClear) {
         // Reset size for new request if the buffer was previously expanded
         if (headerReadBuffer.capacity() > Constants.DEFAULT_HEADER_READ_BUFFER_SIZE) {
             headerReadBuffer = ByteBuffer.allocate(Constants.DEFAULT_HEADER_READ_BUFFER_SIZE);
+        } else if (forceClear) {
+            // Discard any undecoded bytes left by an abandoned header block
+            headerReadBuffer.clear();
         }
     }
 
